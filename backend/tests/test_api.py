@@ -250,3 +250,150 @@ class MarineRanchTests(unittest.TestCase):
         data = resp.json()
         self.assertTrue(data["ok"])
         self.assertIn("feeds", data)
+
+    # ==================== 饲料库存差额回执 ====================
+
+    FEED_TYPE = "测试库存饲料"
+
+    def _action(self, module, entry_id, action):
+        return self.client.post(f"/api/{module}/{entry_id}/actions", json={"action": action}).json()
+
+    def _availability(self, feed_type=None):
+        return self.client.get(
+            f"/api/cross/feed/availability?feed_type={feed_type or self.FEED_TYPE}"
+        ).json()["availability"]
+
+    def test_23_feed_availability_kg_net(self):
+        """0.8t按800kg计；草稿采购与已撤回投喂不计入净额：800-120=680。"""
+        # 已确认采购 0.8t
+        resp = self.client.post("/api/feed_purchase", json={"values": {
+            "采购日期": "2026-12-01", "供应商": "测试供应商", "饲料类型": self.FEED_TYPE,
+            "数量": "0.8t", "单价": "9元/kg", "经办人": "仓管"
+        }})
+        pid = resp.json()["entry"]["id"]
+        type(self).purchase_id = pid
+        self.assertTrue(self._action("feed_purchase", pid, "提交确认")["ok"])
+        self.assertTrue(self._action("feed_purchase", pid, "提交采购记录")["ok"])
+        # 草稿采购 350kg（不计入）
+        resp = self.client.post("/api/feed_purchase", json={"values": {
+            "采购日期": "2026-12-02", "供应商": "测试供应商", "饲料类型": self.FEED_TYPE,
+            "数量": "350kg"
+        }})
+        self.assertTrue(resp.json()["ok"])
+        # 已确认投喂 120kg
+        resp = self.client.post("/api/feed_log", json={"values": {
+            "饲料类型": self.FEED_TYPE, "投喂量": "120kg", "投喂时间": "2026-12-02 08:00",
+            "投喂区域": "AQUA-001", "操作员": "投喂员"
+        }})
+        lid = resp.json()["entry"]["id"]
+        type(self).feed_log_id = lid
+        self.assertTrue(self._action("feed_log", lid, "提交确认")["ok"])
+        self.assertTrue(self._action("feed_log", lid, "提交投喂批次")["ok"])
+        # 已撤回投喂 40kg（不扣减）
+        resp = self.client.post("/api/feed_log", json={"values": {
+            "饲料类型": self.FEED_TYPE, "投喂量": "40kg", "投喂时间": "2026-12-02 09:00",
+            "投喂区域": "AQUA-001", "操作员": "投喂员"
+        }})
+        lid2 = resp.json()["entry"]["id"]
+        self.assertTrue(self._action("feed_log", lid2, "提交确认")["ok"])
+        self.assertTrue(self._action("feed_log", lid2, "提交投喂批次")["ok"])
+        self.assertTrue(self._action("feed_log", lid2, "撤回记录")["ok"])
+        # 净额：800kg 到货 - 120kg 已用 = 680kg
+        avail = self._availability()
+        self.assertEqual(avail["total_purchased_kg"], 800)
+        self.assertEqual(avail["total_fed_kg"], 120)
+        self.assertEqual(avail["remaining_kg"], 680)
+        self.assertEqual(avail["breakdown"]["draft_purchase_kg"], 350)
+        self.assertEqual(avail["breakdown"]["withdrawn_fed_kg"], 40)
+        self.assertTrue(avail["receipt_no"].startswith("STK-"))
+
+    def test_24_feed_confirm_idempotent(self):
+        """原领料回执只扣一次：重发已成功的120kg确认，余量仍为680kg。"""
+        lid = type(self).feed_log_id
+        again = self._action("feed_log", lid, "提交投喂批次")
+        self.assertTrue(again["ok"])
+        self.assertIn("未再次扣减", again["message"])
+        entry = self.client.get(f"/api/feed_log/{lid}").json()
+        self.assertEqual(entry["扣减回执"], f"LL-{lid}")
+        self.assertEqual(self._availability()["remaining_kg"], 680)
+
+    def test_25_purchase_withdrawal_difference_receipt(self):
+        """采购撤回不否认已交付的120kg，差额回执挂待办，投喂回执可查原采购批次。"""
+        pid = type(self).purchase_id
+        resp = self._action("feed_purchase", pid, "撤回记录")
+        self.assertTrue(resp["ok"])
+        receipt = resp["entry"]["差额回执"]
+        self.assertEqual(receipt["采购量kg"], 800)
+        self.assertEqual(receipt["已交付kg"], 120)
+        self.assertEqual(receipt["未交付kg"], 680)
+        self.assertTrue(resp["entry"]["差额待办"])
+        # 已交付的120kg不归回采购余量：余量归0
+        avail = self._availability()
+        self.assertEqual(avail["total_fed_kg"], 120)
+        self.assertEqual(avail["remaining_kg"], 0)
+        self.assertEqual(len(avail["conflicts"]), 1)
+        conflict = avail["conflicts"][0]
+        self.assertEqual(conflict["purchase_id"], pid)
+        self.assertEqual(conflict["delivery_state"], "部分交付")
+        self.assertTrue(conflict["verify"])
+        # 回看当时投喂回执须能查原采购批次
+        entry = self.client.get(f"/api/feed_log/{type(self).feed_log_id}").json()
+        self.assertIn(str(pid), str(entry["采购批次"]))
+        # 并发/重复撤回幂等
+        again = self._action("feed_purchase", pid, "撤回记录")
+        self.assertTrue(again["ok"])
+        self.assertIn("重复撤回", again["message"])
+
+    def test_26_delivery_report_and_verify(self):
+        """出料台凭原出料号补报实际交付，回投喂确认核验后更新差额回执。"""
+        pid = type(self).purchase_id
+        # 超额补报被拒
+        over = self.client.post("/api/cross/feed/delivery_report", json={
+            "出料号": f"PO-{pid}", "实际交付kg": 9999
+        }).json()
+        self.assertFalse(over["ok"])
+        # 补报100kg → 待确认（待领出库）
+        resp = self.client.post("/api/cross/feed/delivery_report", json={
+            "出料号": f"PO-{pid}", "实际交付kg": 100, "投喂区域": "AQUA-001", "操作员": "出料台"
+        }).json()
+        self.assertTrue(resp["ok"])
+        lid = resp["entry"]["id"]
+        self.assertEqual(resp["entry"]["status"], "待确认")
+        # 待领出库与同批撤回冲突在差额回执中可见
+        conflict = self._availability()["conflicts"][0]
+        self.assertIn(lid, conflict["pending_feed_log_ids"])
+        # 回到投喂确认核验
+        confirm = self._action("feed_log", lid, "提交投喂批次")
+        self.assertTrue(confirm["ok"])
+        purchase = self.client.get(f"/api/feed_purchase/{pid}").json()
+        self.assertEqual(purchase["差额回执"]["已交付kg"], 220)
+        self.assertEqual(purchase["差额回执"]["未交付kg"], 580)
+        avail = self._availability()
+        self.assertEqual(avail["total_fed_kg"], 220)
+        self.assertEqual(avail["remaining_kg"], 0)
+
+    def test_27_restore_difference(self):
+        """仓库复核后恢复未交付部分，余量回升且冲突消除。"""
+        pid = type(self).purchase_id
+        resp = self._action("feed_purchase", pid, "复核恢复差额")
+        self.assertTrue(resp["ok"])
+        self.assertFalse(resp["entry"]["差额待办"])
+        avail = self._availability()
+        self.assertEqual(avail["remaining_kg"], 580)
+        self.assertEqual(len(avail["conflicts"]), 0)
+        # 再次恢复被拒
+        again = self._action("feed_purchase", pid, "复核恢复差额")
+        self.assertFalse(again["ok"])
+
+    def test_28_ton_unit_normalized(self):
+        """吨单位统一折算公斤：1.5吨按1500kg计。"""
+        resp = self.client.post("/api/feed_purchase", json={"values": {
+            "采购日期": "2026-12-03", "供应商": "测试供应商", "饲料类型": "测试吨位饲料",
+            "数量": "1.5吨"
+        }})
+        pid = resp.json()["entry"]["id"]
+        self.assertTrue(self._action("feed_purchase", pid, "提交确认")["ok"])
+        self.assertTrue(self._action("feed_purchase", pid, "提交采购记录")["ok"])
+        avail = self._availability("测试吨位饲料")
+        self.assertEqual(avail["total_purchased_kg"], 1500)
+        self.assertEqual(avail["remaining_kg"], 1500)

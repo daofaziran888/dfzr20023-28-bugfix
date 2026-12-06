@@ -1,6 +1,13 @@
 import { request } from './client'
 import { moduleMeta } from '@/data/modules'
-import type { ActionResult, EntryRow, OverviewResult, PageResult } from '@/data/types'
+import type {
+  ActionResult,
+  DeliveryReportResult,
+  EntryRow,
+  FeedAvailabilityResult,
+  OverviewResult,
+  PageResult,
+} from '@/data/types'
 
 export { moduleMeta }
 
@@ -66,5 +73,26 @@ export async function downloadEntries(
 export async function loadOverview(): Promise<OverviewResult> {
   const response = await request('/api/overview')
   if (!response.ok) throw new Error('运营概览读取失败')
+  return await response.json()
+}
+
+/** 查询饲料库存差额回执：仓管确认领用前据此核对到货、已用与余量。 */
+export async function getFeedAvailability(feedType: string): Promise<FeedAvailabilityResult> {
+  const response = await request(`/api/cross/feed/availability?feed_type=${encodeURIComponent(feedType)}`)
+  return await response.json()
+}
+
+/** 出料台凭原出料号补报实际交付，生成待确认投喂批次回投喂端核验。 */
+export async function reportFeedDelivery(payload: {
+  出料号: string
+  实际交付kg: number
+  饲料类型?: string
+  投喂区域?: string
+  操作员?: string
+}): Promise<DeliveryReportResult> {
+  const response = await request('/api/cross/feed/delivery_report', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
   return await response.json()
 }

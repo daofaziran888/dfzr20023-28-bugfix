@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter
+from pydantic import BaseModel
 
 from app.services.aquafarm import AquafarmService
 from app.services.feed_log import FeedLogService
@@ -25,11 +26,32 @@ def predict_harvest_spec(zone: str) -> dict:
 
 @router.get("/feed/availability")
 def feed_availability(feed_type: str = "") -> dict:
-    """查询饲料库存与投喂匹配情况。"""
+    """查询饲料库存差额回执（公斤口径，只计已确认到货与已确认投喂）。"""
     if not feed_type:
         return {"ok": False, "message": "请提供饲料类型参数"}
     result = feed_svc.get_feed_availability(feed_type)
     return {"ok": True, "availability": result}
+
+
+class DeliveryReportPayload(BaseModel):
+    出料号: str
+    实际交付kg: float
+    饲料类型: str = ""
+    投喂区域: str = ""
+    操作员: str = ""
+
+
+@router.post("/feed/delivery_report")
+def feed_delivery_report(payload: DeliveryReportPayload) -> dict:
+    """出料台凭原出料号补报实际交付，生成待确认投喂批次回投喂端核验。"""
+    entry, message = feed_svc.report_delivery(
+        discharge_no=payload.出料号,
+        delivered_kg=payload.实际交付kg,
+        feed_type=payload.饲料类型,
+        zone=payload.投喂区域,
+        operator=payload.操作员,
+    )
+    return {"ok": entry is not None, "message": message, "entry": entry}
 
 
 @router.get("/feed/history/{zone}")
